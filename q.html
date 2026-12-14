@@ -1626,8 +1626,9 @@
 
             // 全量词库索引：key -> 完整词条数据（含音标），用于错词数据补全
             let allWordsMap = new Map();
-            // 单词原文 -> 该词所在行主键（"dictId#序号"），用于打字上报时定位并更新复习字段
+            // 单词原文 -> 该词在当前词库中的全部行主键（"dictId#序号"数组）；同一单词可能有多行，打字上报/标记/重置需同步更新全部行
             let allRowsMap = new Map();
+            function getRowKeysOf(word) { return allRowsMap.get(word) || []; }
 
             // owner 模式：直接以 DB_VERSION 打开并负责建库/升级建表（逻辑在 db-core.js）
             function initDB() {
@@ -1912,6 +1913,7 @@
             function buildAllWordsMap() {
                 return new Promise((resolve) => {
                     allWordsMap.clear();
+                    allRowsMap.clear(); // 每次重建前清空，避免切换词库后残留旧词库的行映射
                     if (!db || !db.objectStoreNames.contains(STORE_ALL) || !activeDictId) {
                         resolve();
                         return;
@@ -1927,7 +1929,8 @@
                             const key = getWordKey(data);
                             if (key) {
                                 allWordsMap.set(key, data);
-                                allRowsMap.set(key, cursor.key);
+                                if (!allRowsMap.has(key)) allRowsMap.set(key, []);
+                                allRowsMap.get(key).push(cursor.key);
                             }
                             cursor.continue();
                         } else { resolve(); }
@@ -1980,7 +1983,10 @@
             function getReviewStats() {
                 if (!db || !db.objectStoreNames.contains(STORE_ALL)) return Promise.resolve({ dueTotal: 0, learnedTotal: 0, unlearnedTotal: 0, masteredTotal: 0, stageDist: [] });
                 const now = Date.now();
-                let dueTotal = 0, learnedTotal = 0, unlearnedTotal = 0, masteredTotal = 0;
+                let learnedTotal = 0, unlearnedTotal = 0, masteredTotal = 0;
+                // 待复习按单词去重；单词任一行已掌握则整词排除（与复习队列口径一致）
+                const masteredWords = new Set(); // 含已掌握行的单词
+                const dueWords = new Set();      // 含到期已学行的单词
                 // 阶段分布：stageDist[rx] = 该阶段的已学词数（未学词不入分布）
                 const stageDist = [];
                 const transaction = db.transaction([STORE_ALL], 'readonly');
@@ -1992,14 +1998,16 @@
                         const cursor = e.target.result;
                         if (cursor) {
                             const v = cursor.value || {};
+                            const word = getWordKey(v.data || {}) || cursor.key;
                             if (v.mx === true) {
                                 masteredTotal++; // 已掌握的词不参与复习统计
+                                masteredWords.add(word);
                                 cursor.continue();
                                 return;
                             }
                             if (typeof v.dx === 'number') {
                                 learnedTotal++;
-                                if (v.dx <= now) dueTotal++;
+                                if (v.dx <= now) dueWords.add(word);
                                 const stage = (typeof v.rx === 'number' && v.rx >= 0) ? v.rx : 0;
                                 if (!stageDist[stage]) stageDist[stage] = 0;
                                 stageDist[stage]++;
@@ -2007,7 +2015,11 @@
                                 unlearnedTotal++; // 未学词不计入待复习
                             }
                             cursor.continue();
-                        } else { resolve({ dueTotal: dueTotal, learnedTotal: learnedTotal, unlearnedTotal: unlearnedTotal, masteredTotal: masteredTotal, stageDist: stageDist }); }
+                        } else {
+                            let dueTotal = 0;
+                            dueWords.forEach((w) => { if (!masteredWords.has(w)) dueTotal++; });
+                            resolve({ dueTotal: dueTotal, learnedTotal: learnedTotal, unlearnedTotal: unlearnedTotal, masteredTotal: masteredTotal, stageDist: stageDist });
+                        }
                     };
                     req.onerror = () => resolve({ dueTotal: 0, learnedTotal: 0, unlearnedTotal: 0, masteredTotal: 0, stageDist: [] });
                 });
@@ -2055,6 +2067,7 @@
                         }
                         const now = Date.now();
                         const scheduled = []; // 已学过的到期词，按下次复习时间升序
+                        const masteredWords = new Set(); // 含已掌握行的单词（整词不进入复习队列）
                         const transaction = db.transaction([STORE_ALL], 'readonly');
                         const store = transaction.objectStore(STORE_ALL);
                         const range = IDBKeyRange.bound(dictKeyPrefix(activeDictId), dictKeyPrefix(activeDictId) + '\uffff');
@@ -2063,19 +2076,29 @@
                             const cursor = e.target.result;
                             if (cursor) {
                                 const v = cursor.value || {};
-                                // 已掌握(mx=true)的词不进入复习队列
+                                const word = getWordKey(v.data || {}) || cursor.key;
+                                // 已掌握(mx=true)的行：记录其单词，整词不进入复习队列
                                 if (v.mx === true) {
+                                    masteredWords.add(word);
                                     cursor.continue();
                                     return;
                                 }
                                 // 仅收集已学（有 dx 字段）且已到期的词；未学过的词不进入复习队列
                                 if (typeof v.dx === 'number' && v.dx <= now) {
-                                    scheduled.push({ rowKey: cursor.key, due: v.dx });
+                                    scheduled.push({ rowKey: cursor.key, word: word, due: v.dx });
                                 }
                                 cursor.continue();
                             } else {
                                 scheduled.sort((a, b) => (a.due - b.due) || String(a.rowKey).localeCompare(String(b.rowKey)));
-                                currentGroupWords = scheduled.slice(offset, offset + pageSize).map(item => item.rowKey);
+                                // 同一单词只保留最早到期的一行，且排除已掌握的单词（与 getReviewStats 口径一致）
+                                const seen = new Set();
+                                const queue = [];
+                                scheduled.forEach((item) => {
+                                    if (masteredWords.has(item.word) || seen.has(item.word)) return;
+                                    seen.add(item.word);
+                                    queue.push(item.rowKey);
+                                });
+                                currentGroupWords = queue.slice(offset, offset + pageSize);
                                 resolve();
                             }
                         };
@@ -2217,25 +2240,35 @@
                 else if (msg.type === 'logTyping') {
                     const success = msg.correct !== false;
                     const key = getWordKey(msg.data);
-                    const rowKey = allRowsMap.get(key);
-                    if (!rowKey) {
+                    const rowKeys = getRowKeysOf(key);
+                    if (rowKeys.length === 0) {
                         // 未在当前词库索引中（如跨词库错词），跳过进度更新
                         const stats0 = await getReviewStats();
                         self.postMessage({ type: 'typingLogged', dueTs: 0, stage: 0, stats: stats0 });
                         return;
                     }
-                    const rec = await getReviewRecord(rowKey);
+                    // 同一单词的所有行共享一份复习进度：以最近一次打字（rl 最大）的已学行为基准计算下一阶段
+                    const entries = [];
+                    for (const rk of rowKeys) entries.push({ rowKey: rk, rec: await getReviewRecord(rk) });
+                    let base = null;
+                    for (const en of entries) {
+                        if (en.rec && typeof en.rec.rx === 'number' && (!base || (en.rec.rl || 0) > (base.rl || 0))) base = en.rec;
+                    }
                     const now = Date.now();
-                    const curStage = rec && typeof rec.rx === 'number' ? rec.rx : 0;
+                    const curStage = base ? base.rx : 0;
                     const maxStage = REVIEW_INTERVALS_MS.length;
                     // 打对：阶段 +1（封顶不再提升）；打错：重置为 0（1 秒后立即复查）
                     const nextStage = success ? (curStage >= maxStage ? curStage : curStage + 1) : 0;
                     const intervalIdx = success ? Math.min(curStage, maxStage - 1) : 0;
                     const dueTs = now + REVIEW_INTERVALS_MS[intervalIdx];
-                    const row = { id: rowKey, data: (rec && rec.data) || msg.data, dx: dueTs, rx: nextStage, rl: now };
-                    if (rec && rec.dictId) row.dictId = rec.dictId;
-                    if (rec && rec.mx) row.mx = true; // 保留已掌握标记（已掌握词不重新进入复习）
-                    await saveReviewRecord(rowKey, row);
+                    // 逐行写入相同的复习进度，各行保留自身的已掌握标记
+                    for (const en of entries) {
+                        const rec = en.rec;
+                        const row = { id: en.rowKey, data: (rec && rec.data) || msg.data, dx: dueTs, rx: nextStage, rl: now };
+                        if (rec && rec.dictId) row.dictId = rec.dictId;
+                        if (rec && rec.mx) row.mx = true; // 保留已掌握标记（已掌握词不重新进入复习）
+                        await saveReviewRecord(en.rowKey, row);
+                    }
                     // 写库完成后再统计，避免下拉计数差 1
                     const stats = await getReviewStats();
                     self.postMessage({ type: 'typingLogged', dueTs: dueTs, stage: nextStage, stats: stats });
@@ -2250,25 +2283,29 @@
                 // 查询单个词的复习进度（从未写入过记录则返回 null）
                 else if (msg.type === 'getReviewInfo') {
                     const key = getWordKey(msg.data);
-                    const rowKey = allRowsMap.get(key);
+                    const recs = [];
+                    for (const rk of getRowKeysOf(key)) {
+                        const r = await getReviewRecord(rk);
+                        if (r) recs.push(r);
+                    }
                     let info = null;
-                    if (rowKey) {
-                        const rec = await getReviewRecord(rowKey);
-                        if (rec) {
-                            const now = Date.now();
-                            const stage = (typeof rec.rx === 'number' && rec.rx >= 0) ? rec.rx : 0;
-                            const maxStage = REVIEW_INTERVALS_MS.length;
-                            info = {
-                                stage: stage,
-                                maxStage: maxStage,
-                                mastered: rec.mx === true,
-                                nextIntervalLabel: stage < maxStage ? formatInterval(REVIEW_INTERVALS_MS[stage]) : 'Graduated (review in 30 days)',
-                                isDue: typeof rec.dx === 'number' && rec.dx <= now,
-                                dueTs: typeof rec.dx === 'number' ? rec.dx : 0,
-                                lastTypedTs: rec.rl || 0,
-                                nextReviewIn: typeof rec.dx === 'number' ? formatDuration(rec.dx - now) : ''
-                            };
-                        }
+                    if (recs.length > 0) {
+                        // 同一单词多行：任一行已掌握即视为已掌握；进度取其中已学（有 dx）的行
+                        const rec = recs.find((r) => typeof r.dx === 'number') || recs[0];
+                        const mastered = recs.some((r) => r.mx === true);
+                        const now = Date.now();
+                        const stage = (typeof rec.rx === 'number' && rec.rx >= 0) ? rec.rx : 0;
+                        const maxStage = REVIEW_INTERVALS_MS.length;
+                        info = {
+                            stage: stage,
+                            maxStage: maxStage,
+                            mastered: mastered,
+                            nextIntervalLabel: stage < maxStage ? formatInterval(REVIEW_INTERVALS_MS[stage]) : 'Graduated (review in 30 days)',
+                            isDue: !mastered && typeof rec.dx === 'number' && rec.dx <= now, // 已掌握的词不进入复习
+                            dueTs: typeof rec.dx === 'number' ? rec.dx : 0,
+                            lastTypedTs: rec.rl || 0,
+                            nextReviewIn: typeof rec.dx === 'number' ? formatDuration(rec.dx - now) : ''
+                        };
                     }
                     self.postMessage({ type: 'reviewInfo', seq: msg.seq, info: info });
                 }
@@ -2276,15 +2313,14 @@
                 // 重置单个词的复习进度（清除 dx/rx/rl/mx，视为未学，1 秒后重新进入队列）
                 else if (msg.type === 'resetReview') {
                     const key = getWordKey(msg.data);
-                    const rowKey = allRowsMap.get(key);
-                    if (rowKey) {
-                        const rec = await getReviewRecord(rowKey);
+                    for (const rk of getRowKeysOf(key)) {
+                        const rec = await getReviewRecord(rk);
                         if (rec) {
                             delete rec.dx;
                             delete rec.rx;
                             delete rec.rl;
                             delete rec.mx; // 重置同时取消已掌握标记，确保重新进入复习队列
-                            await saveReviewRecord(rowKey, rec);
+                            await saveReviewRecord(rk, rec);
                         }
                     }
                     const stats = await getReviewStats();
@@ -2294,20 +2330,19 @@
                 // 标记/取消标记单词为「已掌握(mx)」：已掌握的词被复习队列与统计过滤
                 else if (msg.type === 'setMastered') {
                     const key = getWordKey(msg.data);
-                    const rowKey = allRowsMap.get(key);
-                    let mastered = false;
-                    if (rowKey) {
-                        const rec = await getReviewRecord(rowKey);
+                    const rowKeys = getRowKeysOf(key);
+                    // 同一单词的所有行一起标记/取消，避免词库中的重复行残留未掌握状态
+                    for (const rk of rowKeys) {
+                        const rec = await getReviewRecord(rk);
                         if (rec) {
                             rec.mx = msg.mastered === true;
-                            await saveReviewRecord(rowKey, rec);
-                            mastered = rec.mx === true;
+                            await saveReviewRecord(rk, rec);
                         } else if (msg.mastered === true) {
                             // 从未打过也允许直接标记已掌握（跳过该词），写入一行 mx 记录
-                            await saveReviewRecord(rowKey, { id: rowKey, mx: true });
-                            mastered = true;
+                            await saveReviewRecord(rk, { id: rk, mx: true });
                         }
                     }
+                    const mastered = rowKeys.length > 0 && msg.mastered === true;
                     const stats = await getReviewStats();
                     self.postMessage({ type: 'masteredUpdated', seq: msg.seq, mastered: mastered, stats: stats });
                 }
